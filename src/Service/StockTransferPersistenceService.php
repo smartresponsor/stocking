@@ -54,6 +54,15 @@ final class StockTransferPersistenceService
                 if (!$existingOut instanceof StockMovementEntity || !$existingIn instanceof StockMovementEntity) {
                     throw new \RuntimeException('Transfer ledger is incomplete for an existing idempotency key.');
                 }
+                $this->assertReplayMatches(
+                    $existingOut,
+                    $existingIn,
+                    $stockItemId,
+                    $sourceLocationReference,
+                    $destinationLocationReference,
+                    $quantity,
+                    $transferReference,
+                );
 
                 return ['out' => $existingOut, 'in' => $existingIn];
             }
@@ -101,6 +110,31 @@ final class StockTransferPersistenceService
 
             return $movements;
         });
+    }
+
+    private function assertReplayMatches(
+        StockMovementEntity $existingOut,
+        StockMovementEntity $existingIn,
+        string $stockItemId,
+        string $sourceLocationReference,
+        string $destinationLocationReference,
+        int $quantity,
+        string $transferReference,
+    ): void {
+        if (
+            $existingOut->stockItemId !== $stockItemId
+            || $existingIn->stockItemId !== $stockItemId
+            || $existingOut->locationReference !== $sourceLocationReference
+            || $existingIn->locationReference !== $destinationLocationReference
+            || StockMovementEntity::TYPE_TRANSFER_OUT !== $existingOut->type
+            || StockMovementEntity::TYPE_TRANSFER_IN !== $existingIn->type
+            || $existingOut->onHandDelta !== -$quantity
+            || $existingIn->onHandDelta !== $quantity
+            || $existingOut->reference !== $transferReference
+            || $existingIn->reference !== $transferReference
+        ) {
+            throw new \InvalidArgumentException('Idempotency key was already used for a different transfer command.');
+        }
     }
 
     private static function movementKey(string $type, string $idempotencyKey): string

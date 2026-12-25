@@ -74,6 +74,65 @@ final class StockMovementPersistenceServiceTest extends TestCase
         self::assertSame(4, $destination->onHand());
     }
 
+    public function testTransferIdempotencyKeyRejectsADifferentCommand(): void
+    {
+        $cases = [
+            ['stock-2', 'loc-a', 'loc-b', 3, 'transfer-1'],
+            ['stock-1', 'loc-c', 'loc-b', 3, 'transfer-1'],
+            ['stock-1', 'loc-a', 'loc-c', 3, 'transfer-1'],
+            ['stock-1', 'loc-a', 'loc-b', 4, 'transfer-1'],
+            ['stock-1', 'loc-a', 'loc-b', 3, 'transfer-2'],
+        ];
+
+        foreach ($cases as [$stockItemId, $sourceLocation, $destinationLocation, $quantity, $reference]) {
+            $em = $this->entityManager();
+            (new SchemaTool($em))->createSchema($em->getMetadataFactory()->getAllMetadata());
+            $em->persist(new StockLevelEntity('stock-1', 'loc-a', onHand: 10, reserved: 2));
+            $em->persist(new StockLevelEntity('stock-1', 'loc-b', onHand: 1));
+            $em->flush();
+            $service = new StockTransferPersistenceService(
+                new StockTransactionRepository($em),
+                new StockLevelRepository($em),
+                new StockMovementRepository($em),
+                new StockTransferService(),
+            );
+            $service->transfer(
+                'stock-1',
+                'loc-a',
+                'loc-b',
+                3,
+                'movement-out-1',
+                'movement-in-1',
+                'transfer-retry-1',
+                new \DateTimeImmutable('2026-09-21T12:00:00+00:00'),
+                'transfer-1',
+            );
+
+            try {
+                $service->transfer(
+                    $stockItemId,
+                    $sourceLocation,
+                    $destinationLocation,
+                    $quantity,
+                    'ignored-out',
+                    'ignored-in',
+                    'transfer-retry-1',
+                    new \DateTimeImmutable('2026-09-21T12:05:00+00:00'),
+                    $reference,
+                );
+                self::fail('Expected a different transfer command to conflict.');
+            } catch (\InvalidArgumentException $exception) {
+                self::assertSame('Idempotency key was already used for a different transfer command.', $exception->getMessage());
+            }
+
+            $connection = $em->getConnection();
+            self::assertSame(7, (int) $connection->fetchOne('SELECT on_hand FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-a']));
+            self::assertSame(2, (int) $connection->fetchOne('SELECT reserved FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-a']));
+            self::assertSame(4, (int) $connection->fetchOne('SELECT on_hand FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-b']));
+            self::assertSame(2, (int) $connection->fetchOne('SELECT COUNT(*) FROM stock_movement'));
+        }
+    }
+
     public function testIncompleteTransferLedgerRejectsReplayAndLeavesStockUnchanged(): void
     {
         $em = $this->entityManager();
