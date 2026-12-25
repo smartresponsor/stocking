@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Stocking\Tests\Integration;
 
 use App\Stocking\Entity\StockLevelEntity;
+use App\Stocking\Entity\StockMovementEntity;
 use App\Stocking\Repository\StockLevelRepository;
 use App\Stocking\Repository\StockMovementRepository;
 use App\Stocking\Repository\StockTransactionRepository;
@@ -71,6 +72,115 @@ final class StockMovementPersistenceServiceTest extends TestCase
         self::assertInstanceOf(StockLevelEntity::class, $destination);
         self::assertSame(7, $source->onHand());
         self::assertSame(4, $destination->onHand());
+    }
+
+    public function testTransferIdempotencyKeyRejectsADifferentCommand(): void
+    {
+        $cases = [
+            ['stock-2', 'loc-a', 'loc-b', 3, 'transfer-1'],
+            ['stock-1', 'loc-c', 'loc-b', 3, 'transfer-1'],
+            ['stock-1', 'loc-a', 'loc-c', 3, 'transfer-1'],
+            ['stock-1', 'loc-a', 'loc-b', 4, 'transfer-1'],
+            ['stock-1', 'loc-a', 'loc-b', 3, 'transfer-2'],
+        ];
+
+        foreach ($cases as [$stockItemId, $sourceLocation, $destinationLocation, $quantity, $reference]) {
+            $em = $this->entityManager();
+            (new SchemaTool($em))->createSchema($em->getMetadataFactory()->getAllMetadata());
+            $em->persist(new StockLevelEntity('stock-1', 'loc-a', onHand: 10, reserved: 2));
+            $em->persist(new StockLevelEntity('stock-1', 'loc-b', onHand: 1));
+            $em->flush();
+            $service = new StockTransferPersistenceService(
+                new StockTransactionRepository($em),
+                new StockLevelRepository($em),
+                new StockMovementRepository($em),
+                new StockTransferService(),
+            );
+            $service->transfer(
+                'stock-1',
+                'loc-a',
+                'loc-b',
+                3,
+                'movement-out-1',
+                'movement-in-1',
+                'transfer-retry-1',
+                new \DateTimeImmutable('2026-09-21T12:00:00+00:00'),
+                'transfer-1',
+            );
+
+            try {
+                $service->transfer(
+                    $stockItemId,
+                    $sourceLocation,
+                    $destinationLocation,
+                    $quantity,
+                    'ignored-out',
+                    'ignored-in',
+                    'transfer-retry-1',
+                    new \DateTimeImmutable('2026-09-21T12:05:00+00:00'),
+                    $reference,
+                );
+                self::fail('Expected a different transfer command to conflict.');
+            } catch (\InvalidArgumentException $exception) {
+                self::assertSame('Idempotency key was already used for a different transfer command.', $exception->getMessage());
+            }
+
+            $connection = $em->getConnection();
+            self::assertSame(7, (int) $connection->fetchOne('SELECT on_hand FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-a']));
+            self::assertSame(2, (int) $connection->fetchOne('SELECT reserved FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-a']));
+            self::assertSame(4, (int) $connection->fetchOne('SELECT on_hand FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-b']));
+            self::assertSame(2, (int) $connection->fetchOne('SELECT COUNT(*) FROM stock_movement'));
+        }
+    }
+
+    public function testIncompleteTransferLedgerRejectsReplayAndLeavesStockUnchanged(): void
+    {
+        $em = $this->entityManager();
+        (new SchemaTool($em))->createSchema($em->getMetadataFactory()->getAllMetadata());
+        $em->persist(new StockLevelEntity('stock-1', 'loc-a', onHand: 10, reserved: 2));
+        $em->persist(new StockLevelEntity('stock-1', 'loc-b', onHand: 1));
+        $idempotencyKey = 'transfer-retry-partial';
+        $em->persist(new StockMovementEntity(
+            id: 'partial-out',
+            idempotencyKey: hash('sha256', 'transfer-out|'.$idempotencyKey),
+            stockItemId: 'stock-1',
+            locationReference: 'loc-a',
+            type: StockMovementEntity::TYPE_TRANSFER_OUT,
+            occurredAt: new \DateTimeImmutable('2026-09-21T12:00:00+00:00'),
+            reference: 'transfer-partial',
+            onHandDelta: -3,
+        ));
+        $em->flush();
+
+        $service = new StockTransferPersistenceService(
+            new StockTransactionRepository($em),
+            new StockLevelRepository($em),
+            new StockMovementRepository($em),
+            new StockTransferService(),
+        );
+
+        try {
+            $service->transfer(
+                'stock-1',
+                'loc-a',
+                'loc-b',
+                3,
+                'movement-out-2',
+                'movement-in-2',
+                $idempotencyKey,
+                new \DateTimeImmutable('2026-09-21T12:05:00+00:00'),
+                'transfer-partial',
+            );
+            self::fail('Expected an incomplete transfer ledger to be rejected.');
+        } catch (\RuntimeException $exception) {
+            self::assertSame('Transfer ledger is incomplete for an existing idempotency key.', $exception->getMessage());
+        }
+
+        $connection = $em->getConnection();
+        self::assertSame(10, (int) $connection->fetchOne('SELECT on_hand FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-a']));
+        self::assertSame(1, (int) $connection->fetchOne('SELECT on_hand FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-b']));
+        self::assertSame(2, (int) $connection->fetchOne('SELECT reserved FROM stock_level WHERE stock_item_id = ? AND location_reference = ?', ['stock-1', 'loc-a']));
+        self::assertSame(1, (int) $connection->fetchOne('SELECT COUNT(*) FROM stock_movement'));
     }
 
     public function testReconciliationReplayDoesNotApplyCountTwice(): void
